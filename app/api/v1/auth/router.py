@@ -6,13 +6,14 @@ from app.api.core.database import get_db
 from app.api.core.upstash import redis_client
 from app.api.core.models import User
 from .services import generate_otp
-from sqlalchemy import select
+from sqlalchemy import select, delete
 from app.api.utils.email import send_email
 from .services import register_new_user_with_session, register_session, get_ip_address, verify_session, verify_refresh_token, create_access_token
 from app.api.core.oauth import oauth
 from app.api.core.env import env_data
 from fastapi.exceptions import HTTPException
 from .schemas import VerifyRefreshTokenPayload, AccessTokenSessionData
+from app.api.core.models import Session
 auth_router = APIRouter()
 
 @auth_router.post("/signup")
@@ -220,3 +221,21 @@ async def refresh (verify_refresh_token_payload: VerifyRefreshTokenPayload = Dep
        "message": "Token has been successfully refreshed",
        "data": { "access_token": access_token }
     }
+
+@auth_router.post("/logout")
+async def logout (session_payload: AccessTokenSessionData = Depends(verify_session), db_session: AsyncSession = Depends(get_db)):
+   session_id = session_payload["id"]
+   try:
+      await db_session.execute(delete(Session).where(Session.id == session_id))
+      await redis_client.delete(f"session:{session_id}")
+      await db_session.commit()
+      return JSONResponse(status_code=status.HTTP_200_OK, content={
+         "success": True,
+         "message": "You have been successfully logged out."
+      })
+   except Exception as e:
+      await db_session.rollback()
+      raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail={
+         "success": False,
+         "message": "Something went wrong. Please try again later.",
+      })

@@ -54,9 +54,15 @@ def decode_token (token: str, secret: str):
         payload = jwt.decode(token, env_data[secret], algorithms=["HS256"])
         return payload
     except jwt.InvalidTokenError:
-        return {"success": False,"message": "Invalid token."}
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail={
+            "success": False,
+            "message": "Invalid token.",
+        })
     except jwt.ExpiredSignatureError:
-        return {"success": False, "message": "Token has expired. Please login again."}
+       raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail={
+           "success": False,
+           "message": "Token has expired. Please login again."
+       })
 
 def create_refresh_token(payload: RefreshTokenPayload) -> str:
     to_encode = payload.copy()
@@ -143,6 +149,7 @@ async def register_new_user_with_session(
         # Prepare the session payload
         session_payload = {
             "id": new_session.id,
+            "user_id": new_user.id,
             "ip_address": new_session.ip_address,
             "user_agent": new_session.user_agent,
             "onboarding_complete": False,
@@ -259,6 +266,7 @@ async def register_session(
         # Prepare the session payload
         session_payload = {
             "id": new_session.id,
+            "user_id": new_session.user_id,
             "ip_address": new_session.ip_address,
             "user_agent": new_session.user_agent,
             "onboarding_complete": is_onboarded
@@ -315,39 +323,30 @@ async def register_session(
 security = CustomHTTPBearer()
 async def verify_session (credentials: HTTPAuthorizationCredentials = Depends(security)) -> AccessTokenSessionData:
     token = credentials.credentials
-    payload: AccessTokenPayload = decode_token(token=token, secret="access_token_secret")
+    payload = decode_token(token=token, secret="access_token_secret")
 
     # Extract necessary data
+    user_id = payload["sub"]
     session_id = payload["session"]["id"]
     ip_address = payload["session"]["ip_address"]
     user_agent = payload["session"]["user_agent"]
     onboarding_complete = payload["session"]["onboarding_complete"]
-    session_raw: AccessTokenSessionData = await redis_client.get(f"session:{session_id}")
+    session_raw = await redis_client.get(f"session:{session_id}")
+
+    # Prepare the session payload
+    session_payload = {
+        "id": session_id,
+        "ip_address": ip_address,
+        "user_id": user_id,
+        "user_agent": user_agent,
+        "onboarding_complete": onboarding_complete
+    }
 
     if not session_raw:
-        if not onboarding_complete:
-            raise HTTPException(
-              status_code=status.HTTP_403_FORBIDDEN,
-              detail={
-                  "success": False,
-                  "message": (
-                      "Please complete your profile setup to access this"
-                      " resource."
-                  ),
-              },
-            )
-
         # ======= Cache Miss ======= #
         access_token_expires_at = get_token_expiration(token=token)
         if not access_token_expires_at:
             raise Exception("Failed to decode token expiration")
-        
-        session_payload = {
-            "id": session_id,
-            "ip_address": ip_address,
-            "user_agent": user_agent,
-            "onboarding_complete": onboarding_complete
-        }
 
         # Calculate the time remaining until expiration
         time_remaining = access_token_expires_at - datetime.now(timezone.utc)
@@ -359,21 +358,8 @@ async def verify_session (credentials: HTTPAuthorizationCredentials = Depends(se
         # Return the session payload
         return session_payload
     else:
-        session = json.loads(session_raw)
-        if not session["onboarding_complete"]:
-           raise HTTPException(
-              status_code=status.HTTP_403_FORBIDDEN,
-              detail={
-                  "success": False,
-                  "message": (
-                      "Please complete your profile setup to access this"
-                      " resource."
-                  ),
-              },
-            )
-        
         # ======= Cache Hit ======= #
-        return payload
+        return session_payload
 
 async def verify_refresh_token (x_refresh_token: str | None = Header(default=None), db_session: AsyncSession = Depends(get_db)):
     if not x_refresh_token:

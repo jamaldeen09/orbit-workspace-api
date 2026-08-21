@@ -1,0 +1,75 @@
+from fastapi import APIRouter, Depends, status
+from .schemas import OnboardingPayload
+from app.api.core.database import get_db
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.api.v1.auth.services import verify_session, create_access_token, get_token_expiration
+from app.api.v1.auth.schemas import SessionClaims
+from sqlalchemy import update
+from app.api.core.models import User
+from fastapi.exceptions import HTTPException
+from app.api.core.upstash import redis_client
+from datetime import timezone, datetime
+import json
+user_router = APIRouter()
+
+@user_router.patch("/onboarding")
+async def onboarding(payload: OnboardingPayload, verify_session_payload = Depends(verify_session), db_session: AsyncSession = Depends(get_db)):
+    user_id = verify_session_payload["user_id"]
+    session_id = verify_session_payload["id"]
+    ip_address = verify_session_payload["ip_address"]
+    user_agent = verify_session_payload["user_agent"]
+    try:
+        # Update the user's full_name column
+        await db_session.execute(update(User).where(User.id == user_id).values(full_name=payload.full_name))
+
+        # Prepare the session claims
+        session_claims: SessionClaims = {
+            "id": session_id,
+            "ip_address": ip_address,
+            "user_agent": user_agent,
+            "onboarding_complete": True
+        }
+
+        # Generate a new access_token
+        # Get the expiration date of the access token
+        access_token = create_access_token({"sub": user_id, "session": session_claims})
+        access_token_expires_at = get_token_expiration(access_token)
+
+        # Make sure the expiration date exists
+        if not access_token_expires_at:
+            raise Exception("Could not decode access token's expiration.")
+
+        # Calculate the time remaining until expiration
+        current_time = datetime.now(timezone.utc)
+        time_remaining = access_token_expires_at - current_time
+        ttl_seconds = max(1, int(time_remaining.total_seconds()))
+
+        # Cache the client's session in redis
+        await redis_client.setex(f"session:{session_id}", ttl_seconds, json.dumps({**session_claims,"user_id":user_id}))
+
+        # Commit the changes to redis
+        await db_session.commit()
+
+        # Return a success response
+        return {
+            "success":True,
+            "message": "Successfully completed onboarding process.",
+            "data": {"access_token": access_token}
+        }
+    except Exception as e:
+        # Rollback the changes
+        await db_session.rollback()
+        print(f"[Users] Error occured in /api/v1/users/onboarding route: {e}")
+        error_message_str = str(e)
+        message = (
+          error_message_str
+          if "profile" in error_message_str
+          else "Something went wrong. Please try again shortly."
+        )
+
+        # Raise an exception
+        raise HTTPException(
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR, 
+            detail={"success": False,"message":message}
+        )
+

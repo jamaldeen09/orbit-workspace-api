@@ -5,96 +5,57 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.core.database import get_db
 from app.api.core.upstash import redis_client
 from app.api.core.models import User
-from .services import generate_otp
 from sqlalchemy import select, delete
-from app.api.utils.email import send_email
-from .services import register_new_user_with_session, register_session, get_ip_address, verify_session, verify_refresh_token, create_access_token
+from .services import get_ip_address, verify_session, verify_refresh_token, create_access_token, initiate_email_verification, provision_otp_user, create_login_session, provision_oauth_user, create_oauth_login_session, get_token_expiration
 from app.api.core.oauth import oauth
 from app.api.core.env import env_data
 from fastapi.exceptions import HTTPException
-from .schemas import VerifyRefreshTokenPayload, AccessTokenSessionData
+from .schemas import VerifyRefreshTokenPayload, SessionClaimsCache, SessionClaims
 from app.api.core.models import Session
+from datetime import datetime, timezone
+import json
 auth_router = APIRouter()
 
 @auth_router.post("/signup")
-async def signup (payload: SignupPayload, background_tasks: BackgroundTasks, session: AsyncSession = Depends(get_db)):
-    # Extract the email from the payload
-    # Check if the user already has a record in the database
+async def signup (payload: SignupPayload, background_tasks: BackgroundTasks, db_session: AsyncSession = Depends(get_db)):
+    # Extract the email from the request body and use it to check if the user has already been registered in the db
     email = payload.email
-    result = await session.execute(select(User.id).where(User.email == email))
+    result = await db_session.execute(select(User.id).where(User.email == email))
+    user_id = result.scalar_one_or_none()
 
-    # Extract the User object
-    user = result.scalar_one_or_none()
-    if user:
+    # Prevent users that have already been registered from attempting to sign up again
+    if user_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={
             "success": False,
             "message": "A user with your email address was found. Please login to continue.",
         })
     
-    # Generate an OTP
-    otp = generate_otp()
+    # Initiate email verification
+    await initiate_email_verification(email=email, background_tasks=background_tasks)
 
-    # Store the OTP in redis
-    try:
-        await redis_client.setex(f"otp:{email}", 600, otp)
-    except Exception as e:
-        print(f"[Authentication] Redis operation .setex() failed in /api/v1/auth/signup route: {e}")
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={
-            "success": False,
-            "message": "Something went wrong. Please try again shortly.",
-        })
-    
-    # Prepare to send an email to the user containing the otp (add it to background tasks)
-    email_subject=f"Your verification code is: {otp}"
-    html_content = f"""<div style="font-family:sans-serif;max-width:280px;padding:12px;font-size:12px;color:#333;">
-  <b>Verification Code</b>
-  <div style="background:#f3f4f6;padding:8px;text-align:center;letter-spacing:4px;font-size:20px;font-weight:bold;margin:8px 0;">{otp}</div>
-  <span style="color:#666;">Expires in 10 mins.</span>
-</div>"""
-    background_tasks.add_task(send_email, email, email_subject, html_content)
-
-    # Return a success response
+    # Return a success response 
     return JSONResponse(status_code=status.HTTP_200_OK, content={
         "success": True,
         "message": "An OTP has been sent to your email. Please check your inbox.",
     })
-
+      
 @auth_router.post("/login")
-async def login (payload: LoginPayload, background_tasks: BackgroundTasks, session: AsyncSession = Depends(get_db)):
-    # Extract the email from the payload
-    # Check if the user already has a record in the database
+async def login (payload: LoginPayload, background_tasks: BackgroundTasks, db_session: AsyncSession = Depends(get_db)):
+    # Extract the email from the request body and use it to check if the user has been registered in the db
     email = payload.email
-    result = await session.execute(select(User.id).where(User.email == email))
+    result = await db_session.execute(select(User.id).where(User.email == email))
+    user_id = result.scalar_one_or_none()
 
-    # Extract the User object
-    user = result.scalar_one_or_none()
-    if not user:
+    # Prevent user's that have not been registered from attempting to log into
+    # a non existent account
+    if not user_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={
             "success": False,
             "message": "Your account was not found. Please create a new account to continue.",
         })
     
-    # Generate an OTP
-    otp = generate_otp()
-
-    # Store the OTP in redis
-    try:
-        await redis_client.setex(f"otp:{email}", 600, otp)
-    except Exception as e:
-        print(f"[Authentication] Redis operation .setex() failed in /api/v1/auth/signup route: {e}")
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={
-            "success": False,
-            "message": "Something went wrong. Please try again shortly.",
-        })
-    
-    # Prepare to send an email to the user containing the otp (add it to background tasks)
-    email_subject=f"Your verification code is: {otp}"
-    html_content = f"""<div style="font-family:sans-serif;max-width:280px;padding:12px;font-size:12px;color:#333;">
-  <b>Verification Code</b>
-  <div style="background:#f3f4f6;padding:8px;text-align:center;letter-spacing:4px;font-size:20px;font-weight:bold;margin:8px 0;">{otp}</div>
-  <span style="color:#666;">Expires in 10 mins.</span>
-</div>"""
-    background_tasks.add_task(send_email, email, email_subject, html_content)
+    # Initiate email verification
+    await initiate_email_verification(email=email, background_tasks=background_tasks)
 
     # Return a success response
     return JSONResponse(status_code=status.HTTP_200_OK, content={
@@ -103,55 +64,52 @@ async def login (payload: LoginPayload, background_tasks: BackgroundTasks, sessi
     })
    
 @auth_router.post("/verify-otp")
-async def verify_otp (request: Request, payload: VerifyOTPPayload, session: AsyncSession = Depends(get_db)):
-    # Extract the otp and the user's email from the payload
+async def verify_otp (request: Request, payload: VerifyOTPPayload, db_session: AsyncSession = Depends(get_db)):
+    # Extract the OTP and the email from the request body
     otp = payload.otp
     email = payload.email
 
-    # Check if a user with that mail
+    # Check if an OTP was stored for that email
     stored_otp = await redis_client.get(f"otp:{email}")
 
-    # Check if the OTP exists in redis
+    # If not prevent further action
     if not stored_otp:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={
           "success": False,
           "message": "OTP has most likely expired or was never sent to you.",
         })
            
-    # Check if the provided OTP matches the one stored
+    # If the OTP does exist verify if the OTP provided by the client
+    # is exactly the same as the one stored in redis
     if otp != stored_otp:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={
           "success": False,
            "message": "Invalid OTP."
         })
-
+    
+    # Extract metadata which is going to be stored in the database
+    # and also stored in the JWT payload
     user_agent = request.headers.get("user-agent", None)
     ip_address = get_ip_address(request=request)
-    result = await session.execute(select(User.id, User.email).where(User.email == email))
-    row = result.fetchone()
 
-    if not row:
-       return await register_new_user_with_session(
-        db_session=session,
-        res_type="auth",
-        user_payload={"email": email},
-        consume_otp=True,
-        session_payload={"ip_address": ip_address, "user_agent": user_agent},
-        success_message="Your account has been successfully created.",
-       )
+    # Check if a user with the provided email exists in the database
+    result = await db_session.execute(select(User.id, User.email).where(User.email == email))
+    user = result.fetchone()
+
+    # If the user does not exist in the database, register the user in the database
+    # and create a brand new session for the user
+    if not user:
+        await provision_otp_user(
+          db_session=db_session, email=email, 
+          ip_address=ip_address, user_agent=user_agent
+        )
+    
+    # If the user does exist in the database, register a new session for the user
     else:
-       return await register_session(
-        user_email=row.email,
-        db_session=session,
-        session_payload={
-            "ip_address": ip_address,
-            "user_agent": user_agent,
-            "user_id": row.id,
-        },
-        res_type="auth",
-        consume_otp=True,
-        success_message="Logged in successfully.",
-      )
+        await create_login_session(
+          db_session=db_session, email=email, user_id=user.id,
+          ip_address=ip_address, user_agent=user_agent
+        )
       
 @auth_router.get("/google")
 async def login_via_oauth(request: Request):
@@ -159,7 +117,7 @@ async def login_via_oauth(request: Request):
   return await oauth.create_client("google").authorize_redirect(request, callback_url)
 
 @auth_router.get("/google/callback")
-async def google_callback(request: Request, session: AsyncSession = Depends(get_db)):
+async def google_callback(request: Request, db_session: AsyncSession = Depends(get_db)):
   client = oauth.create_client("google")
 
   # Trade the code returned by the provider for access/id tokens
@@ -170,68 +128,82 @@ async def google_callback(request: Request, session: AsyncSession = Depends(get_
   email = user_info.get("email")
 
   # Check if the user exists in the database  
-  result = await session.execute(select(User.id).where(User.email == email))
-
-  # Extract the User object
+  result = await db_session.execute(select(User.id).where(User.email == email))
   user_id = result.scalar_one_or_none()
+
+  # Extract additional metadata for the session
   user_agent = request.headers.get("user-agent", None)
   ip_address = get_ip_address(request=request)
 
+  # If the user does not exist in the database, register the user in the database
+  # and create a brand new session for the user
   if not user_id:
-    return await register_new_user_with_session( 
-        db_session=session,
-        user_payload={"email":email}, 
-        session_payload={"ip_address": ip_address, "user_agent": user_agent},
-        success_redirect_url="http://localhost:3000/oauth/success",
-        error_redirect_url="http://localhost:3000/oauth/error",
-        res_type="oauth"
+    await provision_oauth_user(
+       db_session=db_session, email=email, 
+       ip_address=ip_address, user_agent=user_agent
     )
+
+  # If the user does exist in the database, register a new session for the user
   else:
-    return await register_session(
-        db_session=session,
-        session_payload={"ip_address":ip_address, "user_agent": user_agent, "user_id": user_id},
-        res_type="oauth",
-        success_redirect_url="http://localhost:3000/oauth/success",
-        error_redirect_url="http://localhost:3000/oauth/error",
+    await create_oauth_login_session(
+        db_session=db_session, email=email, user_id=user_id,
+        ip_address=ip_address, user_agent=user_agent
     )
 
 @auth_router.get("/session")
-async def get_session (session_payload: AccessTokenSessionData = Depends(verify_session)):
+async def get_session (session_claims: SessionClaimsCache = Depends(verify_session)):
     return JSONResponse(status_code=status.HTTP_200_OK, content={
       "success": True,
       "message": "Successfully fetched session",
-      "data": session_payload
+      "data": {"session": session_claims}
     })
    
 @auth_router.post("/refresh")
 async def refresh (verify_refresh_token_payload: VerifyRefreshTokenPayload = Depends(verify_refresh_token)): 
+    session_id = verify_refresh_token_payload["session_id"]
+    ip_address = verify_refresh_token_payload["ip_address"]
+    user_agent = verify_refresh_token_payload["user_agent"]
+    onboarding_complete = verify_refresh_token_payload["onboarding_complete"]
+    user_id = verify_refresh_token_payload["user_id"]
+
+    # Create session claims
+    session_claims: SessionClaims = {
+       "id": session_id,
+       "ip_address": ip_address,
+       "user_agent": user_agent,
+       "onboarding_complete": onboarding_complete,
+    }
+
     # Generate a new access token
-    access_token = create_access_token({
-      "sub": verify_refresh_token_payload["user_id"],
-      "session": {
-        "id": verify_refresh_token_payload["session_id"],
-        "ip_address": verify_refresh_token_payload["ip_address"],
-        "user_agent": verify_refresh_token_payload["user_agent"],
-        "onboarding_complete": verify_refresh_token_payload["onboarding_complete"]
-      }
-    })
+    access_token = create_access_token({"sub":user_id, "session":session_claims})
+    access_token_expires_at = get_token_expiration(token=access_token)
+
+    # If the expiration date was successfully extracted
+    # recache the session
+    if access_token_expires_at:
+       # Calculate the time remaining until expiration
+       time_remaining = access_token_expires_at - datetime.now(timezone.utc)
+       ttl_seconds = max(1, int(time_remaining.total_seconds()))
+
+       # Re-cache the session
+       await redis_client.setex(f"session:{session_id}", ttl_seconds, json.dumps({**session_claims, "user_id": user_id}))
 
     return {
        "success": True,
        "message": "Token has been successfully refreshed",
-       "data": { "access_token": access_token }
+       "data": {"access_token": access_token}
     }
 
 @auth_router.post("/logout")
-async def logout (session_payload: AccessTokenSessionData = Depends(verify_session), db_session: AsyncSession = Depends(get_db)):
-   session_id = session_payload["id"]
+async def logout (session_claims: SessionClaimsCache = Depends(verify_session), db_session: AsyncSession = Depends(get_db)):
+   session_id = session_claims["id"]
    try:
       await db_session.execute(delete(Session).where(Session.id == session_id))
       await redis_client.delete(f"session:{session_id}")
       await db_session.commit()
       return JSONResponse(status_code=status.HTTP_200_OK, content={
-         "success": True,
-         "message": "You have been successfully logged out."
+        "success": True,
+        "message": "You have been successfully logged out."
       })
    except Exception as e:
       await db_session.rollback()

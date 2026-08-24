@@ -11,11 +11,12 @@ class User(Base):
     email = Column(String, unique=True, index=True, nullable=False)
     image = Column(String, nullable=True)
     full_name = Column(String, nullable=True)
-    sessions = relationship("Session", back_populates="user", cascade="all, delete-orphan")
 
     # Timestamps
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    sessions = relationship("Session", back_populates="user", cascade="all, delete-orphan")
 
 class Session(Base):
     __tablename__ = "sessions"
@@ -34,4 +35,3 @@ class Session(Base):
         Index("idx_token_hash_id", "token_hash", "id"),
     )
 
-    

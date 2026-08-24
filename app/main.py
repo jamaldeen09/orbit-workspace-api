@@ -6,8 +6,7 @@ from app.api.utils.validators import format_errors
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from starlette.middleware.sessions import SessionMiddleware
 from app.api.core.env import env_data
-
-app = FastAPI(title="Orbit Workspace API")
+app = FastAPI(title="Orbit Auth Service")
 app.add_middleware(SessionMiddleware, secret_key=env_data["session_secret"])
 
 # Handles validation exception that occur globally
@@ -15,7 +14,7 @@ app.add_middleware(SessionMiddleware, secret_key=env_data["session_secret"])
 async def custom_validation_error_handler(request: Request, exc: RequestValidationError):
     custom_errors = format_errors(exc.errors())
     return JSONResponse(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         content={
             "success": False,
             "message": "Looks like you sent some invalid data. Please fix the highlighted fields.",

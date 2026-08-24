@@ -12,13 +12,14 @@ class EnvData (BaseModel):
     google_callback_url: str
     session_secret: str
 
+
 env_data = {
     "database_url": os.getenv("DATABASE_URL"),
     "resend_api_key": os.getenv("RESEND_API_KEY"),
     "access_token_secret": os.getenv("ACCESS_TOKEN_SECRET"),
     "refresh_token_secret": os.getenv("REFRESH_TOKEN_SECRET"),
     "google_callback_url": os.getenv("GOOGLE_CALLBACK_URL"),
-    "session_secret": os.getenv("SESSION_SECRET")
+    "session_secret": os.getenv("SESSION_SECRET"),
 }
 
 
@@ -30,4 +31,4 @@ def parse_env():
         print(format_errors(errors))
         sys.exit(1)
 
-parse_env()  
+parse_env()

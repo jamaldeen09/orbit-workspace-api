@@ -18,6 +18,7 @@ from sqlalchemy import delete, select
 import json
 from app.api.utils.email import send_email
 from fastapi.exceptions import HTTPException
+from sqlalchemy.exc import OperationalError, ProgrammingError
 
 def generate_otp() -> str:
     return "".join([str(secrets.randbelow(10)) for _ in range(6)])
@@ -206,6 +207,14 @@ async def provision_otp_user(db_session: AsyncSession, email: str, ip_address: s
             "message": "Your account has been successfully created.",
             "data": response_data
         }
+    except OperationalError:
+        await db_session.rollback()
+        raise
+
+    except ProgrammingError:
+        await db_session.rollback()
+        raise
+
     except Exception as e:
         # If an error occurs rollback the changes
         await db_session.rollback()
@@ -214,7 +223,7 @@ async def provision_otp_user(db_session: AsyncSession, email: str, ip_address: s
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={"success": False,"message": "Something went wrong. Please try again shortly.",},
-          )
+        )
         
 async def create_login_session(db_session: AsyncSession, email: str, ip_address: str, user_agent: str, user_id: str):
     try:
@@ -242,6 +251,15 @@ async def create_login_session(db_session: AsyncSession, email: str, ip_address:
             "message": "You have been successfully logged into your account.",
             "data": response_data
         }
+    
+    except OperationalError:
+        await db_session.rollback()
+        raise
+
+    except ProgrammingError:
+        await db_session.rollback()
+        raise
+
     except Exception as e:
         # If an error occurs rollback the changes
         await db_session.rollback()
@@ -283,6 +301,15 @@ async def provision_oauth_user(db_session: AsyncSession, email: str, ip_address:
 
         # Redirect the user to the URL
         return RedirectResponse(url=f"{base_url}?{query_string}")
+    
+    except OperationalError:
+        await db_session.rollback()
+        raise
+
+    except ProgrammingError:
+        await db_session.rollback()
+        raise
+
     except Exception as e:
         # If an error occurs rollback the changes
         await db_session.rollback()
@@ -293,7 +320,7 @@ async def provision_oauth_user(db_session: AsyncSession, email: str, ip_address:
 
         # Redirect the user to the URL
         return RedirectResponse(url=f"{base_url}?{query_string}")
-        
+    
 async def create_oauth_login_session(db_session: AsyncSession, email: str, ip_address: str, user_agent: str, user_id: str):
     query_string: str | None = None
     base_url: str | None = None
@@ -324,6 +351,15 @@ async def create_oauth_login_session(db_session: AsyncSession, email: str, ip_ad
 
         # Redirect the user to the URL
         return RedirectResponse(url=f"{base_url}?{query_string}")
+    
+    except OperationalError:
+        await db_session.rollback()
+        raise
+
+    except ProgrammingError:
+        await db_session.rollback()
+        raise
+
     except Exception as e:
         # If an error occurs rollback the changes
         await db_session.rollback()
@@ -469,9 +505,22 @@ async def verify_refresh_token (x_refresh_token: str | None = Header(default=Non
         try:
             await db_session.execute(delete(Session).where(Session.id == session_id))
             await redis_client.delete(f"session:{session_id}")
-            
             # Commit changes
             await db_session.commit()
+
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail={
+              "success": False,
+              "message": "Session has expired. Please login again."
+            })
+        
+        except OperationalError:
+          await db_session.rollback()
+          raise
+
+        except ProgrammingError:
+          await db_session.rollback()
+          raise
+
         except Exception as e: 
             # Rollback the changes
             await db_session.rollback()
@@ -480,10 +529,6 @@ async def verify_refresh_token (x_refresh_token: str | None = Header(default=Non
                 "success": False,
                 "message": "Something went wrong. Please try again shortly.",
             })
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail={
-            "success": False,
-            "message": "Session has expired. Please login again."
-        })
     
     # If the session has not expired yet compare the refresh token the client provided
     comparison_result = compare_hash(x_refresh_token, session_row.token_hash)

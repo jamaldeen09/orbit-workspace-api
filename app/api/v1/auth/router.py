@@ -154,7 +154,7 @@ async def google_callback(request: Request, db_session: AsyncSession = Depends(g
 async def get_session (session_claims: SessionClaimsCache = Depends(verify_session)):
     return JSONResponse(status_code=status.HTTP_200_OK, content={
       "success": True,
-      "message": "Successfully fetched session",
+      "message": "Successfully fetched session.",
       "data": {"session": session_claims}
     })
    
@@ -190,7 +190,7 @@ async def refresh (verify_refresh_token_payload: VerifyRefreshTokenPayload = Dep
 
     return {
        "success": True,
-       "message": "Token has been successfully refreshed",
+       "message": "Token has been successfully refreshed.",
        "data": {"access_token": access_token}
     }
 

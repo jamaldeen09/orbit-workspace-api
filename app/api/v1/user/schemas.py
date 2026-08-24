@@ -1,14 +1,6 @@
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional
-import re
-
-def _clean_full_name(value: str) -> str:
-    """Shared name sanitisation logic."""
-    cleaned = value.strip()
-    cleaned = re.sub(r"\s+", " ", cleaned)
-    if not re.match(r"^[\w\s\-'.]+$", cleaned, flags=re.UNICODE):
-        raise ValueError("Invalid characters in full name.")
-    return cleaned
+from .services import _clean_full_name
 
 class OnboardingPayload (BaseModel):
     full_name: str = Field(..., min_length=2, max_length=100)
@@ -20,7 +12,7 @@ class OnboardingPayload (BaseModel):
 
 class UpdateProfilePayload (BaseModel):
     full_name: Optional[str] = Field(None, min_length=2, max_length=100)
-    image: Optional[str] = None
+    image_url: Optional[str] = None
 
     @field_validator("full_name", mode="after")
     @classmethod

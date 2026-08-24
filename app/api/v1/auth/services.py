@@ -166,7 +166,7 @@ async def create_user_session(db_session: AsyncSession, ip_address: str, user_ag
     ttl_seconds = max(1, int(time_remaining.total_seconds()))
 
     # Cache the session in redis
-    # TODO: We added an addition user_id field for a reason explain here
+    # We added user_id to the cache to improve user experience in the frontend
     session_claims_cache: SessionClaimsCache = {**session_claims, "user_id": new_session.user_id}
     cache = json.dumps(session_claims_cache)
     await redis_client.setex(f"session:{new_session.id}", ttl_seconds, cache)

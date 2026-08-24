@@ -9,15 +9,17 @@ from app.api.core.models import User
 from fastapi.exceptions import HTTPException
 from app.api.core.upstash import redis_client
 from datetime import timezone, datetime
+from app.api.v1.auth.schemas import SessionClaimsCache
 import json
+from sqlalchemy.exc import OperationalError, ProgrammingError
 user_router = APIRouter()
 
 @user_router.patch("/onboarding")
-async def onboarding(payload: OnboardingPayload, verify_session_payload = Depends(verify_session), db_session: AsyncSession = Depends(get_db)):
-    user_id = verify_session_payload["user_id"]
-    session_id = verify_session_payload["id"]
-    ip_address = verify_session_payload["ip_address"]
-    user_agent = verify_session_payload["user_agent"]
+async def onboarding(payload: OnboardingPayload, session_claims: SessionClaimsCache = Depends(verify_session), db_session: AsyncSession = Depends(get_db)):
+    user_id = session_claims["user_id"]
+    session_id = session_claims["id"]
+    ip_address = session_claims["ip_address"]
+    user_agent = session_claims["user_agent"]
     try:
         # Update the user's full_name column
         await db_session.execute(update(User).where(User.id == user_id).values(full_name=payload.full_name))
@@ -56,51 +58,53 @@ async def onboarding(payload: OnboardingPayload, verify_session_payload = Depend
             "message": "Successfully completed onboarding process.",
             "data": {"access_token": access_token}
         }
+    
+    except OperationalError:
+        await db_session.rollback()
+        raise
+
+    except ProgrammingError:
+        await db_session.rollback()
+        raise
+
     except Exception as e:
         # Rollback the changes
         await db_session.rollback()
         print(f"[Users] Error occured in /api/v1/users/onboarding route: {e}")
-        error_message_str = str(e)
-        message = (
-          error_message_str
-          if "profile" in error_message_str
-          else "Something went wrong. Please try again shortly."
-        )
 
         # Raise an exception
         raise HTTPException(
             status=status.HTTP_500_INTERNAL_SERVER_ERROR, 
-            detail={"success": False,"message":message}
+            detail={"success": False,"message":"Something went wrong. Please try again shortly."}
         )
 
-@user_router.patch("/profile")
-async def update_profile(payload: UpdateProfilePayload, verify_session_payload = Depends(verify_session), db_session: AsyncSession = Depends(get_db)):
+@user_router.patch("/profile/me")
+async def update_profile(payload: UpdateProfilePayload, session_claims: SessionClaimsCache = Depends(verify_session), db_session: AsyncSession = Depends(get_db)):
     # Make sure at least one field is being updated
-    if payload.full_name is None and payload.image is None:
+    if payload.full_name is None and payload.image_url is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"success": False, "message": "Please provide at least a full name or an image URL to update."}
         )
 
-    user_id = verify_session_payload["user_id"]
-    session_id = verify_session_payload["id"]
-    ip_address = verify_session_payload["ip_address"]
-    user_agent = verify_session_payload["user_agent"]
-
+    user_id = session_claims["user_id"]
+    session_id = session_claims["id"]
+    ip_address = session_claims["ip_address"]
+    user_agent = session_claims["user_agent"]
     try:
         # Build update values dynamically based on what was provided
         update_values = {}
         if payload.full_name is not None:
             update_values["full_name"] = payload.full_name
-        if payload.image is not None:
-            update_values["image"] = payload.image
+        if payload.image_url is not None:
+            update_values["image"] = payload.image_url
 
         # Update the user's profile in the database
         await db_session.execute(update(User).where(User.id == user_id).values(**update_values))
 
         # Determine onboarding status after the update
         # If the user just set their full_name for the first time, they are now onboarded
-        is_onboarded = verify_session_payload.get("onboarding_complete", False)
+        is_onboarded = session_claims.get("onboarding_complete", False)
         if payload.full_name is not None:
             is_onboarded = True
 
@@ -136,10 +140,18 @@ async def update_profile(payload: UpdateProfilePayload, verify_session_payload =
             "message": "Your profile has been successfully updated.",
             "data": {"access_token": access_token}
         }
+    
+    except OperationalError:
+        await db_session.rollback()
+        raise
+
+    except ProgrammingError:
+        await db_session.rollback()
+        raise
+
     except Exception as e:
         await db_session.rollback()
         print(f"[Users] Error occurred in /api/v1/users/profile route: {e}")
-
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={"success": False, "message": "Something went wrong. Please try again shortly."}

@@ -11,6 +11,9 @@ class EnvData (BaseModel):
     refresh_token_secret: str
     google_callback_url: str
     session_secret: str
+    cloudinary_cloud_name: str
+    cloudinary_api_key: str
+    cloudinary_api_secret: str
 
 
 env_data = {
@@ -20,6 +23,9 @@ env_data = {
     "refresh_token_secret": os.getenv("REFRESH_TOKEN_SECRET"),
     "google_callback_url": os.getenv("GOOGLE_CALLBACK_URL"),
     "session_secret": os.getenv("SESSION_SECRET"),
+    "cloudinary_cloud_name": os.getenv("CLOUDINARY_CLOUD_NAME"),
+    "cloudinary_api_key": os.getenv("CLOUDINARY_API_KEY"),
+    "cloudinary_api_secret": os.getenv("CLOUDINARY_API_SECRET"),
 }
 
 

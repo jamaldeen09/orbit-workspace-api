@@ -13,6 +13,7 @@ from fastapi.exceptions import HTTPException
 from .schemas import VerifyRefreshTokenPayload, SessionClaimsCache, SessionClaims
 from app.api.core.models import Session
 from datetime import datetime, timezone
+from sqlalchemy.exc import OperationalError, ProgrammingError
 import json
 auth_router = APIRouter()
 
@@ -96,17 +97,20 @@ async def verify_otp (request: Request, payload: VerifyOTPPayload, db_session: A
     result = await db_session.execute(select(User.id, User.email).where(User.email == email))
     user = result.fetchone()
 
+    # Invalidate the OTP now that it has been verified
+    await redis_client.delete(f"otp:{email}")
+
     # If the user does not exist in the database, register the user in the database
     # and create a brand new session for the user
     if not user:
-        await provision_otp_user(
+        return await provision_otp_user(
           db_session=db_session, email=email, 
           ip_address=ip_address, user_agent=user_agent
         )
     
     # If the user does exist in the database, register a new session for the user
     else:
-        await create_login_session(
+        return await create_login_session(
           db_session=db_session, email=email, user_id=user.id,
           ip_address=ip_address, user_agent=user_agent
         )
@@ -138,14 +142,14 @@ async def google_callback(request: Request, db_session: AsyncSession = Depends(g
   # If the user does not exist in the database, register the user in the database
   # and create a brand new session for the user
   if not user_id:
-    await provision_oauth_user(
+    return await provision_oauth_user(
        db_session=db_session, email=email, 
        ip_address=ip_address, user_agent=user_agent
     )
 
   # If the user does exist in the database, register a new session for the user
   else:
-    await create_oauth_login_session(
+    return await create_oauth_login_session(
         db_session=db_session, email=email, user_id=user_id,
         ip_address=ip_address, user_agent=user_agent
     )
@@ -211,3 +215,50 @@ async def logout (session_claims: SessionClaimsCache = Depends(verify_session), 
          "success": False,
          "message": "Something went wrong. Please try again later.",
       })
+   
+@auth_router.delete("/users/me")
+async def delete_user(
+  session_claims: SessionClaimsCache = Depends(verify_session),
+  db_session: AsyncSession = Depends(get_db),
+):
+  user_id = session_claims["user_id"]
+  session_id = session_claims["id"]
+
+  try:
+    # Fetch and delete the user
+    result = await db_session.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+
+    if not user:
+      raise Exception("Your account was not found.")
+
+    await db_session.delete(user)
+
+    # Fetch and delete the session model from the database (if stored there)
+    session_result = await db_session.execute(select(Session).where(Session.id == session_id))
+    db_session_obj = session_result.scalar_one_or_none()
+
+    if db_session_obj:
+      await db_session.delete(db_session_obj)
+
+    # Commit all database deletions
+    await db_session.commit()
+
+    # Delete the session from Redis
+    await redis_client.delete(f"session:{session_id}")
+    return None
+  
+  except OperationalError:
+        await db_session.rollback()
+        raise
+
+  except ProgrammingError:
+    await db_session.rollback()
+    raise
+  
+  except Exception as e:
+    await db_session.rollback()
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail=str(e) or "Something went wrong.",
+    )
